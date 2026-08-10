@@ -13,4 +13,7 @@ eagle_meta_cache.zip
 
 deleted_wallpaper.*
 
-scratch.py
+scratch*.py
+
+# Local implementation plans
+specs/

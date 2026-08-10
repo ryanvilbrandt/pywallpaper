@@ -5,6 +5,8 @@ from typing import Union, TypedDict, Callable
 
 import wx
 
+from gui_thread import require_gui_thread
+
 # Optional import for users who haven't reinstalled their packages since a new update
 try:
     from pynput import keyboard
@@ -273,10 +275,16 @@ class KeybindDialog(wx.Dialog):
         self.Bind(wx.EVT_CLOSE, self.on_close)
 
     def on_key(self, key_binds: set[Union[Key, KeyCode]]):
-        self.key_binds = self.listener.format_keybind_combination(key_binds)
+        formatted_keybind = self.listener.format_keybind_combination(key_binds)
+        wx.CallAfter(self.complete_keybind, formatted_keybind)
+
+    def complete_keybind(self, formatted_keybind: str):
+        require_gui_thread("keybinding modal completion")
+        self.key_binds = formatted_keybind
         self.Close()
 
     def on_close(self, _event):
+        require_gui_thread("keybinding modal close")
         self.listener.stop()
         del self.listener
         self.EndModal(wx.ID_OK)

@@ -9,17 +9,21 @@ from src.db import Db
 class TestDb(TestCase):
 
     table = "images_integration_tests"
+    image_columns = (
+        "id, filepath, active, is_directory, times_used, total_times_used, "
+        "include_subdirectories, ephemeral, is_eagle_directory, eagle_folder_data"
+    )
 
     @classmethod
     def setUpClass(cls):
         while not os.path.isdir("database"):
             os.chdir("..")
-        with Db(cls.table) as db:
-            db.make_images_table()
+        with Db(cls.table):
+            pass
 
     def setUp(self):
         with Db(self.table) as db:
-            sql = "DELETE FROM images_integration_tests;"
+            sql = f"DELETE FROM {db.table_id};"
             db.cur.execute(sql)
 
     def test_add_eagle_folder_new(self):
@@ -28,7 +32,7 @@ class TestDb(TestCase):
             self.assertEqual(
                 [{
                     "id": ANY,
-                    "filepath": r"\\NAS\Eagle\Library",
+                    "filepath": "//NAS/Eagle/Library",
                     "active": 1,
                     "is_directory": 1,
                     "times_used": 0,
@@ -38,7 +42,9 @@ class TestDb(TestCase):
                     "is_eagle_directory": 1,
                     "eagle_folder_data": '{"Art": "ABCDEFG"}',
                 }],
-                [dict(d) for d in db._fetch_all(f"SELECT * FROM {self.table};")],
+                [dict(d) for d in db._fetch_all(
+                    f"SELECT {self.image_columns} FROM {db.table_id};"
+                )],
             )
 
     def test_add_eagle_folder_add_same_id(self):
@@ -48,7 +54,7 @@ class TestDb(TestCase):
             self.assertEqual(
                 [{
                     "id": ANY,
-                    "filepath": r"\\NAS\Eagle\Library",
+                    "filepath": "//NAS/Eagle/Library",
                     "active": 1,
                     "is_directory": 1,
                     "times_used": 0,
@@ -58,7 +64,9 @@ class TestDb(TestCase):
                     "is_eagle_directory": 1,
                     "eagle_folder_data": '{"Art": "ABCDEFG", "Art Again": "ABCDEFG"}',
                 }],
-                [dict(d) for d in db._fetch_all(f"SELECT * FROM {self.table};")],
+                [dict(d) for d in db._fetch_all(
+                    f"SELECT {self.image_columns} FROM {db.table_id};"
+                )],
             )
 
     def test_add_eagle_folder_add_two_ids(self):
@@ -68,7 +76,7 @@ class TestDb(TestCase):
             self.assertEqual(
                 [{
                     "id": ANY,
-                    "filepath": r"\\NAS\Eagle\Library",
+                    "filepath": "//NAS/Eagle/Library",
                     "active": 1,
                     "is_directory": 1,
                     "times_used": 0,
@@ -78,7 +86,9 @@ class TestDb(TestCase):
                     "is_eagle_directory": 1,
                     "eagle_folder_data": '{"Art": "ABCDEFG", "Art Again": "ZYXWV"}',
                 }],
-                [dict(d) for d in db._fetch_all(f"SELECT * FROM {self.table};")],
+                [dict(d) for d in db._fetch_all(
+                    f"SELECT {self.image_columns} FROM {db.table_id};"
+                )],
             )
 
     def test_remove_ephemeral_images_in_folder(self):
@@ -102,7 +112,9 @@ class TestDb(TestCase):
                     "is_eagle_directory": 0,
                     "eagle_folder_data": None,
                 }],
-                [dict(d) for d in db._fetch_all(f"SELECT * FROM {self.table};")],
+                [dict(d) for d in db._fetch_all(
+                    f"SELECT {self.image_columns} FROM {db.table_id};"
+                )],
             )
 
     @patch("src.db.choices", return_value=[r"//NAS/Library1/ABC.png"])
@@ -126,7 +138,7 @@ class TestDb(TestCase):
             self.assertEqual(filepaths[0], db.get_random_image_with_weighting())
             choices_mock.assert_called_once_with(tuple(filepaths), weights=[4, 3, 1, 4])
             # Check for times_used normalization
-            sql = "SELECT filepath, times_used FROM images_integration_tests;"
+            sql = f"SELECT filepath, times_used FROM {db.table_id};"
             self.assertEqual(
                 [
                     ("//NAS/Library1/ABC.png", 1),
@@ -170,7 +182,7 @@ class TestDb(TestCase):
             db.increment_times_used(filepaths[5])
             db.increment_times_used(filepaths[5])
             db.normalize_times_used()
-            sql = "SELECT filepath, times_used FROM images_integration_tests;"
+            sql = f"SELECT filepath, times_used FROM {db.table_id};"
             self.assertEqual(
                 [
                     ("//NAS/Library1/ABC.png", 0),
@@ -226,7 +238,7 @@ class TestDb(TestCase):
             self.assertEqual(filepaths[0], db.get_random_image_from_least_used())
             choice_mock.assert_called_once_with(['//NAS/Library1/ABC.png', '//NAS/Library2/WVU.gif'])
             # Check for times_used normalization
-            sql = "SELECT filepath, times_used FROM images_integration_tests;"
+            sql = f"SELECT filepath, times_used FROM {db.table_id};"
             self.assertEqual(
                 [
                     ("//NAS/Library1/ABC.png", 1),
@@ -258,7 +270,7 @@ class TestDb(TestCase):
             db.increment_times_used(filepaths[3])
             db.increment_times_used(filepaths[3])
             db.normalize_times_used()
-            sql = "SELECT filepath, times_used FROM images_integration_tests;"
+            sql = f"SELECT filepath, times_used FROM {db.table_id};"
             self.assertEqual(
                 [
                     ("//NAS/Library1/ABC.png", 1),

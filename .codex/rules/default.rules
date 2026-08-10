@@ -1,0 +1,63 @@
+# Run this repository's unittest suite and focused unittest modules without an
+# approval prompt. Tests are trusted project code, but general Python execution
+# remains subject to the normal sandbox and approval policy.
+prefix_rule(
+    pattern = ["python", "-m", "unittest"],
+    decision = "allow",
+    justification = "Run this trusted repository's automated unittest suite",
+    match = [
+        "python -m unittest tests.unit.test_main_characterization -v",
+        "python -m unittest discover -s tests -v",
+    ],
+    not_match = [
+        "python -m pip install package",
+        "python script.py",
+        "python -c print('arbitrary code')",
+    ],
+)
+
+# Byte-compile project sources as a narrow syntax/import-independent check.
+prefix_rule(
+    pattern = ["python", "-m", "compileall"],
+    decision = "allow",
+    justification = "Byte-compile project Python files for syntax validation",
+    match = [
+        "python -m compileall src tests",
+        "python -m compileall -q src",
+    ],
+    not_match = [
+        "python -m unittest",
+        "python -m pip compile requirements.txt",
+    ],
+)
+
+# PyCharm's project interpreter lives in this repository-local virtual
+# environment. Keep these separate from general virtual-environment execution.
+prefix_rule(
+    pattern = ["venv\\Scripts\\python.exe", "-m", "unittest"],
+    decision = "allow",
+    justification = "Run this trusted repository's tests with its virtual environment",
+    match = [
+        "venv\\\\Scripts\\\\python.exe -m unittest tests.unit.test_main_characterization -v",
+        "venv\\\\Scripts\\\\python.exe -m unittest discover -s tests -v",
+    ],
+    not_match = [
+        "venv\\\\Scripts\\\\python.exe -m pip install package",
+        "venv\\\\Scripts\\\\python.exe script.py",
+        "venv\\\\Scripts\\\\python.exe -c print('arbitrary code')",
+    ],
+)
+
+prefix_rule(
+    pattern = ["venv\\Scripts\\python.exe", "-m", "compileall"],
+    decision = "allow",
+    justification = "Byte-compile project Python files with the virtual environment",
+    match = [
+        "venv\\\\Scripts\\\\python.exe -m compileall src tests",
+        "venv\\\\Scripts\\\\python.exe -m compileall -q src",
+    ],
+    not_match = [
+        "venv\\\\Scripts\\\\python.exe -m unittest",
+        "venv\\\\Scripts\\\\python.exe -m pip compile requirements.txt",
+    ],
+)

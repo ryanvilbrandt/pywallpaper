@@ -195,7 +195,7 @@ class FileViewerFrame(wx.Frame):
             advance_image_after_load = bool(not db.get_all_active_count())
             db.add_images(file_paths)
         if advance_image_after_load:
-            self.parent.trigger_image_loop(None)
+            self.parent.request_wallpaper_change()
         self.populate_grid()
 
     def add_folder_to_list(self, _event):
@@ -218,7 +218,7 @@ class FileViewerFrame(wx.Frame):
             db.add_images(file_paths, ephemeral=True)
         self.parent.add_observer_schedule(dir_path, include_subfolders=include_subfolders)
         if advance_image_after_load:
-            self.parent.trigger_image_loop(None)
+            self.parent.request_wallpaper_change()
         self.populate_grid()
 
     def add_eagle_folder_to_list(self, _event):
@@ -270,7 +270,7 @@ class FileViewerFrame(wx.Frame):
                 db.add_images(file_paths, ephemeral=True)
         self.parent.add_observer_schedule(dir_path, eagle_folder_ids=folder_ids)
         if file_paths and advance_image_after_load:
-            self.parent.trigger_image_loop(None)
+            self.parent.request_wallpaper_change()
         self.populate_grid()
 
     def on_delete_selected(self, _event):

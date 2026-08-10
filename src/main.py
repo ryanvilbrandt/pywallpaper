@@ -1,4 +1,3 @@
-import ctypes
 import json
 import logging
 import os
@@ -12,12 +11,9 @@ from io import BytesIO
 from typing import Union, Optional, Any
 
 import pystray
-import win32api
 import win32clipboard
-import win32evtlog
-import win32evtlogutil
 import wx
-from PIL import Image, ImageFont, ImageDraw, UnidentifiedImageError, ExifTags
+from PIL import Image, ImageFont
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 from wx import Event
@@ -30,11 +26,17 @@ init_logger()
 import utils
 from db import Db
 from file_viewer import FileViewerFrame
-from image_utils import get_common_color, has_transparency
+from gui_thread import require_gui_thread
 from keybind_listener import KeybindListener, KeybindDialog
 from version import VERSION
+from wallpaper_worker import (
+    RenderOptions,
+    WallpaperJobRequest,
+    WallpaperJobResult,
+    WallpaperJobStatus,
+    WallpaperWorker,
+)
 
-SPI_SET_DESKTOP_WALLPAPER = 0x14
 logger = logging.getLogger(__name__)
 
 
@@ -86,6 +88,9 @@ class PyWallpaper(wx.Frame):
         self.next_file_path = ""
         self.temp_file_path = ""
         self.loading_wallpaper = False
+        self.shutting_down = False
+        self.wallpaper_request_id = 0
+        self.active_wallpaper_request = None
         self.file_path_history = []
         self.event_handlers = {}
         self.last_ephemeral_image_refresh = 0
@@ -98,6 +103,7 @@ class PyWallpaper(wx.Frame):
         self.perf.inc("migrate_db")
         self.load_config()
         self.perf.inc("load_config")
+        self.wallpaper_worker = WallpaperWorker(self.config, self.font, self.temp_image_filename)
         self.load_gui()
         self.perf.inc("load_gui")
 
@@ -167,20 +173,7 @@ class PyWallpaper(wx.Frame):
     def load_gui(self):
         # Create a system tray icon
         image = Image.open(self.config.get("Advanced", "Icon path"))
-        menu = (
-            pystray.MenuItem("Advance Image", self.advance_image, default=True),
-            pystray.MenuItem("Open Image File", self.open_image_file),
-            pystray.MenuItem("Copy Image to Clipboard", self.copy_image_to_clipboard),
-            pystray.MenuItem("Go to Image File in Explorer", self.go_to_image_file),
-            pystray.MenuItem("Show Previous Image", self.show_previous_image),
-            pystray.MenuItem("Remove Image", self.remove_image_from_file_list),
-            pystray.MenuItem("Delete Image", self.delete_image),
-            pystray.MenuItem("", None),
-            pystray.MenuItem("Show Window", self.restore_from_tray),
-            pystray.MenuItem("Show Logs Folder", self.show_logs_folder),
-            pystray.MenuItem("Exit", self.on_exit)
-        )
-        self.icon = pystray.Icon("pywallpaper", image, "pyWallpaper", menu)
+        self.icon = pystray.Icon("pywallpaper", image, "pyWallpaper", self.create_tray_menu())
 
         # Create GUI
         p = wx.Panel(self)
@@ -213,23 +206,7 @@ class PyWallpaper(wx.Frame):
         self.add_filepath_checkbox = wx.CheckBox(p, label="Add Filepath to Images?")
         self.add_filepath_checkbox.SetValue(self.config.getboolean("Filepath", "Add Filepath to Images"))
 
-        self.left_padding = wx.SpinCtrl(p, min=0, max=10000)
-        self.right_padding = wx.SpinCtrl(p, min=0, max=10000)
-        self.top_padding = wx.SpinCtrl(p, min=0, max=10000)
-        self.bottom_padding = wx.SpinCtrl(p, min=0, max=10000)
-
-        preset_labels = ["Preset 1", "Preset 2", "Preset 3"]
-        self.padding_presets_radio = wx.RadioBox(
-            p, label="Padding Presets", choices=preset_labels, majorDimension=1, style=wx.RA_SPECIFY_COLS
-        )
-        self.padding_presets_radio.SetSelection(self.settings.get("selected_padding_preset", 0))
-        self.padding_presets_radio.Bind(wx.EVT_RADIOBOX, self.load_padding_preset)
-        self.load_padding_preset(None)
-
-        apply_padding_button = wx.Button(p, label="Apply Padding Changes")
-        apply_padding_button.Bind(wx.EVT_BUTTON, self.apply_padding)
-        self.use_padding_test_checkbox = wx.CheckBox(p, label="Show test wallpaper when applying padding changes?")
-        self.use_padding_test_checkbox.SetValue(False)
+        padding_sizer = self._create_padding_sizer(p)
 
         eph_delay_settings = self.settings.get("ephemeral_refresh_delay", {})
         self.ephemeral_refresh_value = wx.SpinCtrl(
@@ -248,39 +225,7 @@ class PyWallpaper(wx.Frame):
         force_ephemeral_refresh_button = wx.Button(p, label="Rescan folders now")
         force_ephemeral_refresh_button.Bind(wx.EVT_BUTTON, lambda _event: self.refresh_ephemeral_images(force_refresh=True))
 
-        previous_image_keybind = wx.StaticText(p, label=self.settings.get("previous_image_keybind", "<not set>"))
-        previous_image_keybind_set_button = wx.Button(p, label="Set")
-        previous_image_keybind_set_button.SetInitialSize(wx.Size(30, -1))
-        previous_image_keybind_set_button.Bind(
-            wx.EVT_BUTTON, lambda event: self.set_keybind(previous_image_keybind, "previous")
-        )
-        previous_image_keybind_clear_button = wx.Button(p, label="Clear")
-        previous_image_keybind_clear_button.SetInitialSize(wx.Size(40, -1))
-        previous_image_keybind_clear_button.Bind(
-            wx.EVT_BUTTON, lambda event: self.clear_keybind(previous_image_keybind, "previous")
-        )
-        next_image_keybind = wx.StaticText(p, label=self.settings.get("next_image_keybind", "<not set>"))
-        next_image_keybind_set_button = wx.Button(p, label="Set")
-        next_image_keybind_set_button.SetInitialSize(wx.Size(30, -1))
-        next_image_keybind_set_button.Bind(
-            wx.EVT_BUTTON, lambda event: self.set_keybind(next_image_keybind, "next")
-        )
-        next_image_keybind_clear_button = wx.Button(p, label="Clear")
-        next_image_keybind_clear_button.SetInitialSize(wx.Size(40, -1))
-        next_image_keybind_clear_button.Bind(
-            wx.EVT_BUTTON, lambda event: self.clear_keybind(next_image_keybind, "next")
-        )
-        delete_image_keybind = wx.StaticText(p, label=self.settings.get("delete_image_keybind", "<not set>"))
-        delete_image_keybind_set_button = wx.Button(p, label="Set")
-        delete_image_keybind_set_button.SetInitialSize(wx.Size(30, -1))
-        delete_image_keybind_set_button.Bind(
-            wx.EVT_BUTTON, lambda event: self.set_keybind(delete_image_keybind, "delete")
-        )
-        delete_image_keybind_clear_button = wx.Button(p, label="Clear")
-        delete_image_keybind_clear_button.SetInitialSize(wx.Size(40, -1))
-        delete_image_keybind_clear_button.Bind(
-            wx.EVT_BUTTON, lambda event: self.clear_keybind(delete_image_keybind, "delete")
-        )
+        keybind_sizer = self._create_keybind_sizer(p)
 
         redo_colors_button = wx.Button(p, label="Redo Colors for Current Wallpaper")
         redo_colors_button.Bind(
@@ -315,29 +260,6 @@ class PyWallpaper(wx.Frame):
 
         sizer.Add(self.add_filepath_checkbox, wx.SizerFlags().Border(wx.TOP, 10))
 
-        padding_box = wx.StaticBox(p, label="Wallpaper padding (in pixels):")
-        padding_sizer = wx.StaticBoxSizer(padding_box, wx.VERTICAL)
-
-        border_sizer = wx.GridSizer(cols=3)
-        border_sizer.AddMany([
-            (wx.StaticText(p), wx.SizerFlags()),
-            (self.top_padding, wx.SizerFlags()),
-            (wx.StaticText(p), wx.SizerFlags()),
-            (self.left_padding, wx.SizerFlags()),
-            (wx.StaticText(p), wx.SizerFlags()),
-            (self.right_padding, wx.SizerFlags()),
-            (wx.StaticText(p), wx.SizerFlags()),
-            (self.bottom_padding, wx.SizerFlags()),
-        ])
-        # Layout: border_sizer left, radio buttons right
-        padding_row_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        padding_row_sizer.Add(border_sizer, wx.SizerFlags().Expand())
-        padding_row_sizer.Add(self.padding_presets_radio, wx.SizerFlags().Border(wx.LEFT, 10).Align(wx.ALIGN_CENTER_VERTICAL))
-
-        padding_sizer.Add(padding_row_sizer, wx.SizerFlags().Border(wx.TOP, 5))
-        padding_sizer.Add(apply_padding_button, wx.SizerFlags().Border(wx.TOP | wx.BOTTOM, 5))
-        padding_sizer.Add(self.use_padding_test_checkbox, wx.SizerFlags().Border(wx.TOP | wx.BOTTOM, 5))
-
         sizer.Add(padding_sizer, wx.SizerFlags().Border(wx.TOP, 20))
 
         ephemeral_refresh_sizer = wx.BoxSizer(wx.HORIZONTAL)
@@ -351,31 +273,6 @@ class PyWallpaper(wx.Frame):
         sizer.Add(self.enable_ephemeral_refresh_checkbox, wx.SizerFlags().Border(wx.TOP, 5))
         sizer.Add(force_ephemeral_refresh_button, wx.SizerFlags().Border(wx.TOP, 5))
 
-        keybind_box = wx.StaticBox(p, label="Universal Keybinds (usable everywhere)")
-        keybind_sizer = wx.StaticBoxSizer(keybind_box, wx.VERTICAL)
-
-        grid_sizer = wx.FlexGridSizer(3, 4, 5, 5)
-        grid_sizer.AddGrowableCol(1)  # Make the second column expandable
-        # Add elements for 'Previous image'
-        grid_sizer.Add(wx.StaticText(p, label=f'Previous image:'),
-                       wx.SizerFlags().Border(wx.RIGHT, 3).Align(wx.ALIGN_CENTER_VERTICAL))
-        grid_sizer.Add(previous_image_keybind, wx.SizerFlags().Border(wx.RIGHT, 3).Align(wx.ALIGN_CENTER_VERTICAL))
-        grid_sizer.Add(previous_image_keybind_set_button, wx.SizerFlags().Border(wx.RIGHT, 3))
-        grid_sizer.Add(previous_image_keybind_clear_button, wx.SizerFlags().Border(wx.RIGHT, 3))
-        # Add elements for 'Next image'
-        grid_sizer.Add(wx.StaticText(p, label=f'Next image:'),
-                       wx.SizerFlags().Border(wx.RIGHT, 3).Align(wx.ALIGN_CENTER_VERTICAL))
-        grid_sizer.Add(next_image_keybind, wx.SizerFlags().Border(wx.RIGHT, 3).Align(wx.ALIGN_CENTER_VERTICAL))
-        grid_sizer.Add(next_image_keybind_set_button, wx.SizerFlags().Border(wx.RIGHT, 3))
-        grid_sizer.Add(next_image_keybind_clear_button, wx.SizerFlags().Border(wx.RIGHT, 3))
-        # Add elements for 'Delete image'
-        grid_sizer.Add(wx.StaticText(p, label=f'Delete image:'),
-                       wx.SizerFlags().Border(wx.RIGHT, 3).Align(wx.ALIGN_CENTER_VERTICAL))
-        grid_sizer.Add(delete_image_keybind, wx.SizerFlags().Border(wx.RIGHT, 3).Align(wx.ALIGN_CENTER_VERTICAL))
-        grid_sizer.Add(delete_image_keybind_set_button, wx.SizerFlags().Border(wx.RIGHT, 3))
-        grid_sizer.Add(delete_image_keybind_clear_button, wx.SizerFlags().Border(wx.RIGHT, 3))
-
-        keybind_sizer.Add(grid_sizer, wx.SizerFlags(1).Expand())
         sizer.Add(keybind_sizer, wx.SizerFlags(1).Expand().Border(wx.TOP, 10))
 
         sizer.Add(redo_colors_button, wx.SizerFlags().Border(wx.TOP, 10))
@@ -391,11 +288,183 @@ class PyWallpaper(wx.Frame):
         self.SetMinSize(self.GetSize())
 
         if os.getenv("PYWALLPAPER_DEBUG_MODE"):
-            self.Bind(wx.EVT_CLOSE, self.on_exit)
+            self.Bind(wx.EVT_CLOSE, lambda _event: self.on_exit())
             self.Show()
         else:
             # Intercept window close event
             self.Bind(wx.EVT_CLOSE, self.minimize_to_tray)
+
+    def _create_padding_sizer(self, parent: wx.Window) -> wx.StaticBoxSizer:
+        padding_sizer = wx.StaticBoxSizer(
+            wx.VERTICAL,
+            parent,
+            "Wallpaper padding (in pixels):",
+        )
+        padding_box = padding_sizer.GetStaticBox()
+
+        self.left_padding = wx.SpinCtrl(padding_box, min=0, max=10000)
+        self.right_padding = wx.SpinCtrl(padding_box, min=0, max=10000)
+        self.top_padding = wx.SpinCtrl(padding_box, min=0, max=10000)
+        self.bottom_padding = wx.SpinCtrl(padding_box, min=0, max=10000)
+
+        self.padding_presets_radio = wx.RadioBox(
+            padding_box,
+            label="Padding Presets",
+            choices=["Preset 1", "Preset 2", "Preset 3"],
+            majorDimension=1,
+            style=wx.RA_SPECIFY_COLS,
+        )
+        self.padding_presets_radio.SetSelection(
+            self.settings.get("selected_padding_preset", 0)
+        )
+        self.padding_presets_radio.Bind(wx.EVT_RADIOBOX, self.load_padding_preset)
+
+        apply_padding_button = wx.Button(padding_box, label="Apply Padding Changes")
+        apply_padding_button.Bind(wx.EVT_BUTTON, self.apply_padding)
+        self.use_padding_test_checkbox = wx.CheckBox(
+            padding_box,
+            label="Show test wallpaper when applying padding changes?",
+        )
+        self.use_padding_test_checkbox.SetValue(False)
+
+        border_sizer = wx.GridSizer(cols=3)
+        border_sizer.AddMany([
+            (wx.StaticText(padding_box), wx.SizerFlags()),
+            (self.top_padding, wx.SizerFlags()),
+            (wx.StaticText(padding_box), wx.SizerFlags()),
+            (self.left_padding, wx.SizerFlags()),
+            (wx.StaticText(padding_box), wx.SizerFlags()),
+            (self.right_padding, wx.SizerFlags()),
+            (wx.StaticText(padding_box), wx.SizerFlags()),
+            (self.bottom_padding, wx.SizerFlags()),
+        ])
+
+        padding_row_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        padding_row_sizer.Add(border_sizer, wx.SizerFlags().Expand())
+        padding_row_sizer.Add(
+            self.padding_presets_radio,
+            wx.SizerFlags().Border(wx.LEFT, 10).Align(wx.ALIGN_CENTER_VERTICAL),
+        )
+        padding_sizer.Add(padding_row_sizer, wx.SizerFlags().Border(wx.TOP, 5))
+        padding_sizer.Add(
+            apply_padding_button,
+            wx.SizerFlags().Border(wx.TOP | wx.BOTTOM, 5),
+        )
+        padding_sizer.Add(
+            self.use_padding_test_checkbox,
+            wx.SizerFlags().Border(wx.TOP | wx.BOTTOM, 5),
+        )
+
+        self.load_padding_preset(None)
+        return padding_sizer
+
+    def _create_keybind_sizer(self, parent: wx.Window) -> wx.StaticBoxSizer:
+        keybind_sizer = wx.StaticBoxSizer(
+            wx.VERTICAL,
+            parent,
+            "Universal Keybinds (usable everywhere)",
+        )
+        keybind_box = keybind_sizer.GetStaticBox()
+
+        keybind_controls = []
+        for keybind_name, label in (
+            ("previous", "Previous image:"),
+            ("next", "Next image:"),
+            ("delete", "Delete image:"),
+        ):
+            keybind_value = wx.StaticText(
+                keybind_box,
+                label=self.settings.get(f"{keybind_name}_image_keybind", "<not set>"),
+            )
+            set_button = wx.Button(keybind_box, label="Set")
+            set_button.SetInitialSize(wx.Size(30, -1))
+            set_button.Bind(
+                wx.EVT_BUTTON,
+                lambda _event, value=keybind_value, name=keybind_name: self.set_keybind(
+                    value, name
+                ),
+            )
+            clear_button = wx.Button(keybind_box, label="Clear")
+            clear_button.SetInitialSize(wx.Size(40, -1))
+            clear_button.Bind(
+                wx.EVT_BUTTON,
+                lambda _event, value=keybind_value, name=keybind_name: self.clear_keybind(
+                    value, name
+                ),
+            )
+            keybind_controls.append((label, keybind_value, set_button, clear_button))
+
+        grid_sizer = wx.FlexGridSizer(3, 4, 5, 5)
+        grid_sizer.AddGrowableCol(1)
+        for label, keybind_value, set_button, clear_button in keybind_controls:
+            grid_sizer.Add(
+                wx.StaticText(keybind_box, label=label),
+                wx.SizerFlags().Border(wx.RIGHT, 3).Align(wx.ALIGN_CENTER_VERTICAL),
+            )
+            grid_sizer.Add(
+                keybind_value,
+                wx.SizerFlags().Border(wx.RIGHT, 3).Align(wx.ALIGN_CENTER_VERTICAL),
+            )
+            grid_sizer.Add(set_button, wx.SizerFlags().Border(wx.RIGHT, 3))
+            grid_sizer.Add(clear_button, wx.SizerFlags().Border(wx.RIGHT, 3))
+
+        keybind_sizer.Add(grid_sizer, wx.SizerFlags(1).Expand())
+        return keybind_sizer
+
+    def create_tray_menu(self):
+        """Create tray adapters that enter the wx event loop before reading GUI state."""
+        return (
+            pystray.MenuItem(
+                "Advance Image",
+                lambda: self.post_command(self.advance_image),
+                default=True,
+            ),
+            pystray.MenuItem(
+                "Open Image File",
+                lambda: self.post_command(self.open_image_file),
+            ),
+            pystray.MenuItem(
+                "Copy Image to Clipboard",
+                lambda: self.post_command(self.copy_image_to_clipboard),
+            ),
+            pystray.MenuItem(
+                "Go to Image File in Explorer",
+                lambda: self.post_command(self.go_to_image_file),
+            ),
+            pystray.MenuItem(
+                "Show Previous Image",
+                lambda: self.post_command(self.show_previous_image),
+            ),
+            pystray.MenuItem(
+                "Remove Image",
+                lambda: self.post_command(self.remove_image_from_file_list),
+            ),
+            pystray.MenuItem(
+                "Delete Image",
+                lambda: self.post_command(self.delete_image),
+            ),
+            pystray.MenuItem("", None),
+            pystray.MenuItem(
+                "Show Window",
+                lambda: self.post_command(self.restore_from_tray),
+            ),
+            pystray.MenuItem(
+                "Show Logs Folder",
+                lambda: self.post_command(self.show_logs_folder),
+            ),
+            pystray.MenuItem("Exit", lambda: self.post_command(self.on_exit)),
+        )
+
+    def post_command(self, command, /, *args, **kwargs):
+        """Queue an external command and run it only while the frame is active."""
+        def run_on_gui():
+            require_gui_thread("posted application command")
+            if self.shutting_down:
+                logger.debug("Ignoring posted command during shutdown")
+                return
+            command(*args, **kwargs)
+
+        wx.CallAfter(run_on_gui)
 
     def start_keybind_listener(self):
         try:
@@ -403,24 +472,23 @@ class PyWallpaper(wx.Frame):
         except ImportError:
             msg = ("The universal keybinds feature requires the pynput package to be installed.\n"
                    "Please install it using 'pip install -r requirements.txt'")
-            with wx.MessageDialog(self, msg, "pynput not installed") as dialog:
-                dialog.ShowModal()
+            self.post_command(utils.error_dialog, self, msg, "pynput not installed")
             return
 
         self.keybind_listener.register_callback(
             "previous_image",
             self.settings.get("previous_image_keybind"),
-            lambda: wx.CallAfter(self.show_previous_image),
+            lambda: self.post_command(self.show_previous_image),
         )
         self.keybind_listener.register_callback(
             "next_image",
             self.settings.get("next_image_keybind"),
-            lambda: wx.CallAfter(self.pick_and_set_wallpaper),
+            lambda: self.post_command(self.pick_and_set_wallpaper),
         )
         self.keybind_listener.register_callback(
             "delete_image",
             self.settings.get("delete_image_keybind"),
-            lambda: wx.CallAfter(self.delete_image),
+            lambda: self.post_command(self.delete_image),
         )
 
         self.keybind_listener.start()
@@ -444,11 +512,13 @@ class PyWallpaper(wx.Frame):
         t = threading.Thread(name="run_watchdog", target=self.run_watchdog, daemon=True)
         t.start()
 
-        t = threading.Thread(name="start_keybind_listener", target=self.start_keybind_listener, daemon=True)
-        t.start()
+        # pynput owns its listener thread; registration itself stays on wx so it
+        # snapshots settings and assigns application state on the owning thread.
+        self.start_keybind_listener()
 
     # Loop functions
     def trigger_image_loop(self, _event: Event = None, redo_colors: bool = False):
+        require_gui_thread("wallpaper timer handling")
         with Db(self.file_list) as db:
             count = db.get_all_active_count()
         if not count:
@@ -457,308 +527,105 @@ class PyWallpaper(wx.Frame):
             with wx.MessageDialog(self, msg, "Empty wallpaper list") as dialog:
                 dialog.ShowModal()
             return
-        t = threading.Thread(
-            name="image_loop",
-            target=self.pick_and_set_wallpaper,
-            kwargs={"redo_colors": redo_colors},
-            daemon=True,
-        )
-        t.start()
+        self.request_wallpaper_change(redo_colors=redo_colors)
 
     def pick_and_set_wallpaper(self, redo_colors: bool = False):
-        if self.loading_wallpaper:
-            logger.debug("Wallpaper is loading. Skipping.")
-            return
-        self.loading_wallpaper = True
-        try:
-            self.cycle_timer.Stop()
-            if self.is_screensaver_running():
-                wx.CallAfter(self.cycle_timer.StartOnce, self.delay)
-                return
-
-            # If a file was not preloaded, do that now
-            if not self.next_file_path:
-                logger.debug("No image preloaded, doing that now")
-                self.original_file_path = self.pick_new_wallpaper()
-                self.temp_file_path = self.make_image(self.original_file_path, redo_colors)
-            else:
-                self.original_file_path = self.next_file_path
-                self.next_file_path = ""
-
-            # If the file loaded properly, set the desktop wallpaper
-            if self.temp_file_path:
-                self.set_desktop_wallpaper(self.temp_file_path)
-                self.add_to_history(self.original_file_path)
-                wx.CallAfter(self.cycle_timer.StartOnce, self.delay)
-            else:
-                wx.CallAfter(self.cycle_timer.StartOnce, self.error_delay)
-
-            # Preload the next file
-            logger.debug("Preloading next wallpaper")
-            self.next_file_path = self.pick_new_wallpaper()
-            self.temp_file_path = self.make_image(self.next_file_path, redo_colors)
-            if not self.temp_file_path:
-                # Capture preload failure and set it up to load a new file the next time the timer runs
-                self.next_file_path = ""
-
-            wx.CallAfter(self.refresh_ephemeral_images)
-        except Exception:
-            logger.exception("Exception when trying to pick new wallpaper")
-            wx.CallAfter(self.cycle_timer.StartOnce, self.error_delay)
-        finally:
-            self.loading_wallpaper = False
+        self.request_wallpaper_change(redo_colors=redo_colors)
 
     def is_screensaver_running(self) -> bool:
         return False
 
-    def pick_new_wallpaper(self) -> str:
-        test_wallpaper = self.config.get("Advanced", "Load test wallpaper", fallback="").strip('"')
-        test_mode = bool(test_wallpaper)
-        if test_wallpaper:
-            return test_wallpaper
-        with Db(self.file_list) as db:
-            t1 = time.perf_counter_ns()
-            algorithm = self.config.get("Settings", "Random algorithm").lower()
-            if algorithm == "pure":
-                file_path = db.get_random_image(increment=not test_mode)
-            elif algorithm == "weighted":
-                file_path = db.get_random_image_with_weighting(increment=not test_mode)
-            elif algorithm == "least used":
-                file_path = db.get_random_image_from_least_used(increment=not test_mode)
-            else:
-                raise ValueError(f'Invalid value in "Random algorithm" config option: {algorithm}')
-            t2 = time.perf_counter_ns()
-            logger.info(f"Time to get random image: {(t2 - t1) / 1_000_000:.2f} ms")
-        return file_path.replace("/", "\\")
-
     def set_wallpaper(self, file_path: str, redo_colors: bool = False):
         """For setting wallpapers outside the normal image progression"""
+        self.request_wallpaper_change(
+            requested_file_path=file_path,
+            redo_colors=redo_colors,
+            add_to_history=False,
+            preload_next=False,
+        )
+
+    def request_wallpaper_change(
+        self,
+        requested_file_path: str | None = None,
+        redo_colors: bool = False,
+        add_to_history: bool = True,
+        preload_next: bool = True,
+    ) -> None:
+        """Admit one wallpaper job from the GUI thread using a frozen state snapshot."""
+        require_gui_thread("wallpaper request admission")
+        if self.shutting_down:
+            logger.debug("Ignoring wallpaper request during shutdown")
+            return
         if self.loading_wallpaper:
             logger.debug("Wallpaper is loading. Skipping.")
             return
+        self.cycle_timer.Stop()
+        if requested_file_path is None and self.is_screensaver_running():
+            self.cycle_timer.StartOnce(self.delay)
+            return
+
         self.loading_wallpaper = True
-        try:
-            self.cycle_timer.Stop()
-            temp_file_path = self.make_image(file_path, redo_colors)
-            if temp_file_path:
-                self.set_desktop_wallpaper(temp_file_path)
-            wx.CallAfter(self.cycle_timer.StartOnce, self.delay)
-        finally:
-            self.loading_wallpaper = False
+        self.wallpaper_request_id += 1
+        render_options = RenderOptions(
+            add_filepath=self.add_filepath_checkbox.IsChecked(),
+            left_padding=self.left_padding.GetValue(),
+            right_padding=self.right_padding.GetValue(),
+            top_padding=self.top_padding.GetValue(),
+            bottom_padding=self.bottom_padding.GetValue(),
+        )
+        request = WallpaperJobRequest(
+            request_id=self.wallpaper_request_id,
+            file_list=self.file_list,
+            requested_file_path=requested_file_path,
+            preloaded_file_path=self.next_file_path or None,
+            preloaded_temp_file_path=self.temp_file_path or None,
+            redo_colors=redo_colors,
+            add_to_history=add_to_history,
+            preload_next=preload_next,
+            delete_missing_images=self.settings.get("delete_missing_images", False),
+            use_common_color_cache=self.settings.get("use_common_color_cache", True),
+            render_options=render_options,
+        )
+        self.active_wallpaper_request = request
+        threading.Thread(
+            name=f"wallpaper_worker_{request.request_id}",
+            target=self.run_wallpaper_job,
+            args=(request,),
+            daemon=True,
+        ).start()
 
-    def make_image(self, file_path: str, redo_colors: bool = False) -> str:
-        try:
-            t1 = time.perf_counter_ns()
+    def run_wallpaper_job(self, request: WallpaperJobRequest) -> None:
+        result = self.wallpaper_worker.run(request)
+        wx.CallAfter(self.complete_wallpaper_change, result)
 
-            # Open image
-            img = Image.open(file_path)
-            if img.mode == "P":
-                img = img.convert("RGBA")
-            # Reorient the image if needed
-            img = self.reorient_picture(img)
-            # Resize and apply to background
-            img = self.resize_image_to_bg(
-                img,
-                self.str_to_color(self.config.get("Settings", "Background color")),
-                self.str_to_color(self.config.get("Settings", "Border color")),
-                self.str_to_color(self.config.get("Settings", "Padding color")),
-                file_path,
-                redo_colors,
-            )
-            # Add text
-            if self.add_filepath_checkbox.IsChecked():
-                self.add_text_to_image(img, file_path)
-            # Write to the temp file
-            ext = os.path.splitext(file_path)[1]
-            temp_file_path = self.temp_image_filename + ext
-            img.save(temp_file_path)
+    def complete_wallpaper_change(self, result: WallpaperJobResult) -> None:
+        """Commit a worker result on wx, ignoring shutdown and stale completions."""
+        require_gui_thread("wallpaper request completion")
+        if self.shutting_down:
+            logger.debug("Ignoring wallpaper result %s during shutdown", result.request_id)
+            return
+        request = self.active_wallpaper_request
+        if request is None or result.request_id != request.request_id:
+            logger.warning("Ignoring stale wallpaper result %s", result.request_id)
+            return
 
-            t2 = time.perf_counter_ns()
-            logger.info(f"Time to load new image: {(t2 - t1) / 1_000_000:.2f} ms")
-
-            return temp_file_path
-        except (FileNotFoundError, UnidentifiedImageError):
-            logger.exception(f"Couldn't open image path {file_path!r}")
-            self.delete_missing_image(file_path)
-        except OSError as e:
-            logger.exception(f"Failed to process image file: {file_path}")
-            wx.MessageDialog(self, str(e), "Error").ShowModal()
-        return ""
-
-    @staticmethod
-    def reorient_picture(img: Image) -> Image:
-        try:
-            exif = img._getexif()
-        except AttributeError:
-            logger.error("No exif data on image.")
-            return img
-        logger.debug(exif)
-        if exif is None:
-            return img
-        for exif_num, value in exif.items():
-            if ExifTags.TAGS[exif_num] == "Orientation":
-                if value == 3:
-                    img = img.rotate(180, expand=True)
-                elif value == 6:
-                    img = img.rotate(270, expand=True)
-                elif value == 8:
-                    img = img.rotate(90, expand=True)
-                break
-        return img
-
-    @staticmethod
-    def str_to_color(color: str):
-        """
-        Checks if the color string is a tuple of ints, and converts it. Otherwise, returns the string unchanged.
-        """
-        m = re.search(r"(\d+),\s*(\d+),\s*(\d+)", color)
-        if m:
-            return int(m.group(1)), int(m.group(2)), int(m.group(3))
-        return color
-
-    def resize_image_to_bg(self, img: Image, bg_color: str, border_color: str = "", padding_color: str = "",
-                           image_file_path: str = "", redo_cache: bool = False) -> Image:
-        force_monitor_size = self.config.get("Settings", "Force monitor size")
-        if force_monitor_size:
-            monitor_width, monitor_height = [int(x) for x in force_monitor_size.split(", ")]
+        self.next_file_path = result.next_file_path or ""
+        self.temp_file_path = result.next_temp_file_path or ""
+        if result.status is WallpaperJobStatus.SUCCESS and result.applied_file_path:
+            self.original_file_path = result.applied_file_path
+            if request.add_to_history:
+                self.add_to_history(result.applied_file_path)
+            timer_delay = self.delay
         else:
-            monitor_width, monitor_height = win32api.GetSystemMetrics(0), win32api.GetSystemMetrics(1)
+            timer_delay = self.error_delay
+            if result.status is WallpaperJobStatus.ERROR and result.user_message:
+                utils.error_dialog(self, result.user_message)
 
-        bg_color, border_color, padding_color = self.get_bg_border_padding_colors(
-            img, bg_color, border_color, padding_color, image_file_path, redo_cache
-        )
-
-        bg = Image.new("RGB", (monitor_width, monitor_height), bg_color)
-        left_padding = self.left_padding.GetValue()
-        right_padding = self.right_padding.GetValue()
-        top_padding = self.top_padding.GetValue()
-        bottom_padding = self.bottom_padding.GetValue()
-
-        if img:
-            # Determine aspect ratios
-            image_aspect_ratio = img.width / img.height
-            bg_width = bg.width - left_padding - right_padding
-            bg_height = bg.height - top_padding - bottom_padding
-            bg_aspect_ratio = bg_width / bg_height
-            # Pick new image size
-            if image_aspect_ratio > bg_aspect_ratio:
-                new_img_size = (bg_width, round(bg_width / img.width * img.height))
-            else:
-                new_img_size = (round(bg_height / img.height * img.width), bg_height)
-            # Resize image to match bg
-            img = img.resize(new_img_size)
-            # Draw image border first
-            paste_x = (bg_width - img.width) // 2 + left_padding
-            paste_y = (bg_height - img.height) // 2 + top_padding
-            border_size = self.config.getint("Settings", "Border size", fallback=0)
-            if border_size:
-                draw = ImageDraw.Draw(bg)
-                draw.rectangle(
-                    (
-                        paste_x - border_size,
-                        paste_y - border_size,
-                        paste_x + img.width + border_size,
-                        paste_y + img.height + border_size,
-                    ),
-                    fill=border_color
-                )
-            # Paste image on BG
-            bg.paste(img, (paste_x, paste_y), img if has_transparency(img) else None)
-
-        # Add padding after image to cover up the border
-        if padding_color:
-            if left_padding:
-                bg.paste(Image.new("RGB", (left_padding, bg.height), padding_color), (0, 0))
-            if right_padding:
-                bg.paste(Image.new("RGB", (right_padding, bg.height), padding_color), (bg.width - right_padding, 0))
-            if top_padding:
-                bg.paste(Image.new("RGB", (bg.width, top_padding), padding_color), (0, 0))
-            if bottom_padding:
-                bg.paste(Image.new("RGB", (bg.width, bottom_padding), padding_color), (0, bg.height - bottom_padding))
-        return bg
-
-    def get_bg_border_padding_colors(self, img: Image, bg_color: str, border_color: str = "", padding_color: str = "",
-                                     image_file_path: str = "", redo_cache: bool = False) -> tuple[str, str, str]:
-        common_colors = None
-
-        def get_color_by_mode(config_value: str) -> str | tuple[int, int, int]:
-            nonlocal common_colors
-            if "kmean" not in config_value and "mean_shift" not in config_value:
-                return config_value
-            if common_colors is None:
-                set_cache = False
-                if self.settings.get("use_common_color_cache", True) and not redo_cache:
-                    with Db(self.file_list) as db:
-                        common_colors = db.get_common_color_cache(image_file_path)
-                        set_cache = True
-                if common_colors is None:
-                    if "kmean" in config_value:
-                        import kmeans
-                        common_colors = kmeans.get_common_colors_from_image(img, self.config)
-                    elif "mean_shift" in config_value:
-                        import mean_shift
-                        common_colors = mean_shift.get_common_colors_from_image(img, self.config)
-                    else:
-                        raise ValueError(
-                            f"Invalid config value: {config_value} "
-                            f"(I probably need to fix the get_color_by_mode function)"
-                        )
-                else:
-                    logger.info("Using cached common colors")
-                if set_cache or redo_cache:
-                    with Db(self.file_list) as db:
-                        db.set_common_color_cache(image_file_path, common_colors)
-
-            return get_common_color(common_colors, config_value)
-
-        bg_color = get_color_by_mode(bg_color)
-        border_color = get_color_by_mode(border_color)
-        padding_color = get_color_by_mode(padding_color)
-
-        return bg_color, border_color, padding_color
-
-    def add_text_to_image(self, img: Image, text: str):
-        draw = ImageDraw.Draw(img)
-        text_x, text_y, text_width, text_height = draw.textbbox((0, 0), text, font=self.font)
-        text_x = img.width - text_width - 10  # 10 pixels padding from the right
-        text_y = img.height - text_height - 10  # 10 pixels padding from the bottom
-        draw.text(
-            (text_x, text_y),
-            text,
-            font=self.font,
-            fill=self.config.get("Filepath", "Text fill"),
-            stroke_width=self.config.getint("Filepath", "Stroke width"),
-            stroke_fill=self.config.get("Filepath", "Stroke fill")
-        )
-
-    def set_desktop_wallpaper(self, path: str) -> bool:
-        logger.info(f"Loading {path}")
-        t1 = time.perf_counter_ns()
-
-        path = os.path.abspath(path)
-        # Windows doesn't return an error if we set the wallpaper to an invalid path, so do a check here first.
-        if not os.path.isfile(path):
-            self.create_windows_event_log(
-                "Couldn't find the file {}".format(path),
-                event_type=win32evtlog.EVENTLOG_ERROR_TYPE,
-                event_id=2
-            )
-            return False
-        self.create_windows_event_log("Setting wallpaper to {}".format(path))
-        ctypes.windll.user32.SystemParametersInfoW(SPI_SET_DESKTOP_WALLPAPER, 0, path, 0)
-
-        t2 = time.perf_counter_ns()
-        logger.info(f"Time to apply image to desktop: {(t2 - t1) / 1_000_000:.2f} ms")
-        return True
-
-    @staticmethod
-    def create_windows_event_log(message, event_type=win32evtlog.EVENTLOG_INFORMATION_TYPE, event_id=0):
-        win32evtlogutil.ReportEvent(
-            "Python Wallpaper Cycler",
-            event_id,
-            eventType=event_type,
-            strings=[message],
-        )
+        self.loading_wallpaper = False
+        self.active_wallpaper_request = None
+        self.cycle_timer.StartOnce(timer_delay)
+        if request.preload_next:
+            self.refresh_ephemeral_images()
 
     def add_to_history(self, file_path: str):
         self.file_path_history.append(file_path)
@@ -766,21 +633,7 @@ class PyWallpaper(wx.Frame):
         self.file_path_history = self.file_path_history[-1 * history_size:]
         logger.debug(f"History: {self.file_path_history}")
 
-    def delete_missing_image(self, file_path: str):
-        # Only delete the image if the setting is enabled
-        if not self.settings.get("delete_missing_images", False):
-            return
-        # Check if the folder the image is in is accessible. If not, assume it's just a temporary
-        # network/file access issue and end early.
-        directory = os.path.dirname(file_path)
-        if not os.path.isdir(directory):
-            logger.warning("Couldn't access image directory. Not deleting image.")
-            return
-        logger.warning("Deleting image from DB...")
-        with Db(self.file_list) as db:
-            db.delete_image(file_path)
-
-    def show_previous_image(self, _event=None):
+    def show_previous_image(self):
         if not self.file_path_history:
             msg = "No previous images in history."
             with wx.MessageDialog(self, msg, "Empty history list") as dialog:
@@ -816,7 +669,7 @@ class PyWallpaper(wx.Frame):
                               eagle_folder_ids: Optional[list[str]] = None):
         is_eagle = eagle_folder_ids is not None
         if dir_path not in self.event_handlers:
-            event_handler = MyEventHandler(self, dir_path, is_eagle, eagle_folder_ids)
+            event_handler = MyEventHandler(self.file_list, dir_path, is_eagle, eagle_folder_ids)
             self.event_handlers[dir_path] = event_handler
         elif is_eagle:
             event_handler = self.event_handlers[dir_path]
@@ -847,7 +700,7 @@ class PyWallpaper(wx.Frame):
             self.file_list = selected_file_list
         if _event:
             # Only advance image if it was in response to a GUI event
-            self.advance_image(None, None)
+            self.advance_image()
         self.save_setting("selected_file_list", self.file_list)
 
     def set_delay(self, _event):
@@ -884,11 +737,15 @@ class PyWallpaper(wx.Frame):
         }
         self.save_setting(f"padding_preset_{idx}", d)
         if self.use_padding_test_checkbox.GetValue():
-            img = self.resize_image_to_bg(None, "red", "", "white")
-            # Write to the temp file
-            temp_file_path = self.temp_image_filename + ".png"
-            img.save(temp_file_path)
-            self.set_desktop_wallpaper(temp_file_path)
+            render_options = RenderOptions(
+                add_filepath=False,
+                left_padding=d["left"],
+                right_padding=d["right"],
+                top_padding=d["top"],
+                bottom_padding=d["bottom"],
+            )
+            temp_file_path = self.wallpaper_worker.make_padding_test_image(render_options)
+            self.wallpaper_worker.set_desktop_wallpaper(temp_file_path)
         else:
             self.set_wallpaper(self.original_file_path)
 
@@ -904,6 +761,7 @@ class PyWallpaper(wx.Frame):
         self.save_setting("selected_padding_preset", idx)
 
     def set_keybind(self, label: wx.StaticText, keybind_name: str):
+        require_gui_thread("keybinding dialog")
         # self.keybind_listener.stop()
         with KeybindDialog(self) as dialog:
             dialog.ShowModal()
@@ -914,8 +772,6 @@ class PyWallpaper(wx.Frame):
             label.SetLabel(keybinds)
             self.settings[keybind_name + "_image_keybind"] = keybinds
             self.save_settings()
-        # wx.CallAfter(lambda _event: self.keybind_listener.start(), 1)
-
     def clear_keybind(self, label: wx.StaticText, keybind_name: str):
         self.keybind_listener.update_keybind(keybind_name + "_image", None)
         label.SetLabel("<not set>")
@@ -940,13 +796,13 @@ class PyWallpaper(wx.Frame):
             self.running_ephemeral_image_refresh = False
             self.last_ephemeral_image_refresh = time.time()
 
-    def advance_image(self, _icon, _item):
+    def advance_image(self):
         self.trigger_image_loop(None)
 
-    def open_image_file(self, _icon, _item):
+    def open_image_file(self):
         subprocess.run(["cmd", "/c", "start", "", os.path.abspath(self.original_file_path)])
 
-    def copy_image_to_clipboard(self, _icon, _item):
+    def copy_image_to_clipboard(self):
         img = Image.open(self.original_file_path)
 
         # Convert the image to a format suitable for the clipboard (DIB)
@@ -961,25 +817,37 @@ class PyWallpaper(wx.Frame):
         win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
         win32clipboard.CloseClipboard()
 
-    def go_to_image_file(self, _icon, _item):
+    def go_to_image_file(self):
         subprocess.Popen(["explorer", "/select,", os.path.abspath(self.original_file_path)])
 
-    def remove_image_from_file_list(self, _icon, _item):
+    def remove_image_from_file_list(self):
         with Db(self.file_list) as db:
             db.set_active_flag(self.original_file_path, False)
-        self.advance_image(_icon, _item)
+        self.advance_image()
 
-    def delete_image(self, _icon=None, _item=None):
+    def delete_image(self):
+        require_gui_thread("image deletion")
         path = self.original_file_path
         title, message = "Delete image?", f"Are you sure you want to delete {path}"
         with wx.MessageDialog(self, message, title, style=wx.ICON_WARNING | wx.YES_NO) as messageDialog:
             answer = messageDialog.ShowModal()
-            if answer == wx.ID_NO:
-                return
+        if answer != wx.ID_YES:
+            return
+        if not path or self.original_file_path != path:
+            logger.warning("Image changed while delete confirmation was open; ignoring delete")
+            return
+        if not os.path.isfile(path):
+            utils.error_dialog(self, f"Could not find {path}", "Could not delete image")
+            return
         ext = os.path.splitext(path)[1]
         backup_path = self.config.get("Advanced", "Deleted image path") + ext
         logger.info(f"Moving {path} to {backup_path}")
-        shutil.move(path, backup_path)
+        try:
+            shutil.move(path, backup_path)
+        except OSError as exc:
+            logger.exception("Could not move image to deletion backup")
+            utils.error_dialog(self, str(exc), "Could not delete image")
+            return
         with Db(self.file_list) as db:
             db.delete_image(path)
         notification = f"{os.path.basename(path)} has been deleted."
@@ -987,15 +855,15 @@ class PyWallpaper(wx.Frame):
             notification = "..." + notification[-61:]
         self.icon.notify("Deleted wallpaper", notification)
 
-        self.advance_image(_icon, _item)
+        self.trigger_image_loop(None)
 
     def minimize_to_tray(self, _event):
         self.Hide()  # Hide the main window
 
-    def restore_from_tray(self, _icon, _item):
+    def restore_from_tray(self):
         self.Show()  # Restore the main window
 
-    def show_logs_folder(self, _icon, _item):
+    def show_logs_folder(self):
         for handler in logging.getLogger().handlers:
             if isinstance(handler, logging.FileHandler):
                 subprocess.Popen(["explorer", "/select,", os.path.abspath(handler.baseFilename)])
@@ -1003,15 +871,20 @@ class PyWallpaper(wx.Frame):
 
         # Create error modal if we couldn't find a logs folder
         msg = "Could not open logs folder - no active file logger was found."
-        with wx.MessageDialog(self, msg, "Error", style=wx.OK | wx.ICON_ERROR) as dialog:
-            dialog.ShowModal()
+        utils.error_dialog(self, msg)
 
-    def on_exit(self, *_args):
-        if self.icon:
+    def on_exit(self):
+        require_gui_thread("application shutdown")
+        if self.shutting_down:
+            return
+        self.shutting_down = True
+        if getattr(self, "cycle_timer", None):
+            self.cycle_timer.Stop()
+        if getattr(self, "icon", None):
             self.icon.stop()  # Remove the system tray icon
-        if self.observer:
+        if getattr(self, "observer", None):
             self.observer.stop()
-        if self.keybind_listener:
+        if getattr(self, "keybind_listener", None):
             self.keybind_listener.stop()
         wx.Exit()
 
@@ -1022,10 +895,10 @@ class PyWallpaper(wx.Frame):
 
 class MyEventHandler(FileSystemEventHandler):
 
-    def __init__(self, parent: PyWallpaper, dir_path: str, eagle_mode: bool = False,
+    def __init__(self, file_list: str, dir_path: str, eagle_mode: bool = False,
                  eagle_folder_ids: Optional[list[str]] = None):
         super().__init__()
-        self.parent = parent
+        self.file_list = file_list
         self.dir_path = dir_path
         self.eagle_mode = eagle_mode
         self.eagle_folder_ids = eagle_folder_ids
@@ -1057,7 +930,7 @@ class MyEventHandler(FileSystemEventHandler):
             eagle._save_eagle_meta_cache()
             if file_path is None:
                 return
-        with Db(file_list=self.parent.file_list) as db:
+        with Db(file_list=self.file_list) as db:
             db.add_images([file_path], ephemeral=True)
 
     def on_deleted(self, event):
@@ -1065,7 +938,7 @@ class MyEventHandler(FileSystemEventHandler):
             return
         logger.debug(f"File deleted: {event.src_path}")
         file_path = event.src_path.replace("\\", "/")
-        with Db(file_list=self.parent.file_list) as db:
+        with Db(file_list=self.file_list) as db:
             db.delete_image(file_path)
 
 

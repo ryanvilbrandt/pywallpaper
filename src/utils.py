@@ -9,6 +9,7 @@ import wx
 
 from db import Db
 from eagle import get_file_list_in_eagle_folder
+from gui_thread import require_gui_thread
 
 logger = logging.getLogger(__name__)
 __config = None
@@ -67,6 +68,7 @@ def log_perf(title: str = "Total:"):
 
 
 def error_dialog(parent: wx.Frame, message: str, title: str = None):
+    require_gui_thread("error dialog")
     with wx.MessageDialog(parent, message, "Error" if title is None else title,
                           style=wx.OK | wx.ICON_ERROR) as dialog:
         dialog.ShowModal()
