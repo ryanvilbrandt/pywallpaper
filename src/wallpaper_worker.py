@@ -95,19 +95,58 @@ class WallpaperWorker:
 
     def run(self, request: WallpaperJobRequest) -> WallpaperJobResult:
         """Apply one requested/current image and optionally prepare its successor."""
+        started = time.perf_counter_ns()
+        logger.debug(
+            "Wallpaper request %s started (requested=%s, preloaded=%s, preload_next=%s)",
+            request.request_id,
+            bool(request.requested_file_path),
+            bool(request.preloaded_file_path and request.preloaded_temp_file_path),
+            request.preload_next,
+        )
         try:
+            phase_started = time.perf_counter_ns()
             current_path, current_temp, render_status, user_message = self._prepare_current(request)
+            logger.debug(
+                "Wallpaper request %s prepared current image via %s in %.2f ms",
+                request.request_id,
+                (
+                    "requested image"
+                    if request.requested_file_path
+                    else "preload"
+                    if request.preloaded_file_path and request.preloaded_temp_file_path
+                    else "new selection"
+                ),
+                (time.perf_counter_ns() - phase_started) / 1_000_000,
+            )
 
             if render_status is WallpaperJobStatus.SUCCESS and current_temp:
+                phase_started = time.perf_counter_ns()
                 if not self.set_desktop_wallpaper(current_temp):
                     render_status = WallpaperJobStatus.ERROR
                     user_message = f"Could not apply rendered wallpaper {current_temp}"
+                logger.debug(
+                    "Wallpaper request %s applied the desktop wallpaper in %.2f ms",
+                    request.request_id,
+                    (time.perf_counter_ns() - phase_started) / 1_000_000,
+                )
 
             next_path = request.preloaded_file_path if request.requested_file_path else None
             next_temp = request.preloaded_temp_file_path if request.requested_file_path else None
             if request.preload_next:
+                phase_started = time.perf_counter_ns()
                 next_path, next_temp = self._preload_next(request)
+                logger.debug(
+                    "Wallpaper request %s preloaded the next image in %.2f ms",
+                    request.request_id,
+                    (time.perf_counter_ns() - phase_started) / 1_000_000,
+                )
 
+            logger.debug(
+                "Wallpaper request %s completed with status %s in %.2f ms",
+                request.request_id,
+                render_status.name,
+                (time.perf_counter_ns() - started) / 1_000_000,
+            )
             return WallpaperJobResult(
                 request_id=request.request_id,
                 status=render_status,
@@ -156,11 +195,19 @@ class WallpaperWorker:
     def pick_new_wallpaper(self, request: WallpaperJobRequest) -> str:
         test_wallpaper = self.config.get("Advanced", "Load test wallpaper", fallback="").strip('"')
         if test_wallpaper:
+            logger.debug("Using configured test wallpaper instead of database selection")
             return test_wallpaper
 
+        started = time.perf_counter_ns()
         with Db(request.file_list) as db:
-            started = time.perf_counter_ns()
+            connected = time.perf_counter_ns()
+            logger.debug(
+                "Opened wallpaper database for file list %r in %.2f ms",
+                request.file_list,
+                (connected - started) / 1_000_000,
+            )
             algorithm = self.config.get("Settings", "Random algorithm").lower()
+            selection_started = time.perf_counter_ns()
             if algorithm == "pure":
                 file_path = db.get_random_image(increment=True)
             elif algorithm == "weighted":
@@ -169,26 +216,77 @@ class WallpaperWorker:
                 file_path = db.get_random_image_from_least_used(increment=True)
             else:
                 raise ValueError(f'Invalid value in "Random algorithm" config option: {algorithm}')
-            elapsed = time.perf_counter_ns() - started
-            logger.info("Time to get random image: %.2f ms", elapsed / 1_000_000)
+            selection_elapsed = time.perf_counter_ns() - selection_started
+            logger.debug(
+                "Selected wallpaper using the %s algorithm in %.2f ms",
+                algorithm,
+                selection_elapsed / 1_000_000,
+            )
+            closing_started = time.perf_counter_ns()
+        elapsed = time.perf_counter_ns() - started
+        logger.debug(
+            "Wallpaper database commit and close completed in %.2f ms",
+            (time.perf_counter_ns() - closing_started) / 1_000_000,
+        )
+        logger.debug(
+            "Full wallpaper database selection lifecycle completed in %.2f ms",
+            elapsed / 1_000_000,
+        )
+        logger.info("Time to get random image: %.2f ms", selection_elapsed / 1_000_000)
         return file_path.replace("/", "\\")
 
     def make_image(self, file_path: str, request: WallpaperJobRequest) -> RenderOutcome:
         try:
             started = time.perf_counter_ns()
+            phase_started = time.perf_counter_ns()
             with Image.open(file_path) as source_image:
+                logger.debug(
+                    "Opened image header for %r (%s, %dx%d, mode=%s) in %.2f ms",
+                    file_path,
+                    source_image.format,
+                    source_image.width,
+                    source_image.height,
+                    source_image.mode,
+                    (time.perf_counter_ns() - phase_started) / 1_000_000,
+                )
+                phase_started = time.perf_counter_ns()
                 if source_image.mode == "P":
                     image = source_image.convert("RGBA")
                 else:
                     image = source_image.copy()
+                logger.debug(
+                    "Decoded image pixels in %.2f ms",
+                    (time.perf_counter_ns() - phase_started) / 1_000_000,
+                )
+                phase_started = time.perf_counter_ns()
                 image = self.reorient_picture(image)
+                logger.debug(
+                    "Applied image orientation in %.2f ms",
+                    (time.perf_counter_ns() - phase_started) / 1_000_000,
+                )
+                phase_started = time.perf_counter_ns()
                 image = self.resize_image_to_bg(image, file_path, request)
+                logger.debug(
+                    "Built wallpaper canvas in %.2f ms",
+                    (time.perf_counter_ns() - phase_started) / 1_000_000,
+                )
                 if request.render_options.add_filepath:
+                    phase_started = time.perf_counter_ns()
                     self.add_text_to_image(image, file_path)
+                    logger.debug(
+                        "Rendered filepath text in %.2f ms",
+                        (time.perf_counter_ns() - phase_started) / 1_000_000,
+                    )
 
                 extension = os.path.splitext(file_path)[1]
                 temp_file_path = self.temp_image_filename + extension
+                phase_started = time.perf_counter_ns()
                 image.save(temp_file_path)
+                logger.debug(
+                    "Encoded and saved rendered wallpaper as %r in %.2f ms",
+                    temp_file_path,
+                    (time.perf_counter_ns() - phase_started) / 1_000_000,
+                )
 
             elapsed = time.perf_counter_ns() - started
             logger.info("Time to load new image: %.2f ms", elapsed / 1_000_000)
@@ -229,6 +327,7 @@ class WallpaperWorker:
         image_file_path: str,
         request: WallpaperJobRequest,
     ) -> Image.Image:
+        started = time.perf_counter_ns()
         force_monitor_size = self.config.get("Settings", "Force monitor size")
         if force_monitor_size:
             monitor_width, monitor_height = [int(value) for value in force_monitor_size.split(", ")]
@@ -244,7 +343,13 @@ class WallpaperWorker:
             image_file_path,
             request,
         )
+        colors_resolved = time.perf_counter_ns()
+        logger.debug(
+            "Resolved wallpaper colors in %.2f ms",
+            (colors_resolved - started) / 1_000_000,
+        )
 
+        phase_started = time.perf_counter_ns()
         background = Image.new("RGB", (monitor_width, monitor_height), background_color)
         options = request.render_options
         background_width = background.width - options.left_padding - options.right_padding
@@ -256,6 +361,15 @@ class WallpaperWorker:
         else:
             new_size = (round(background_height / image.height * image.width), background_height)
         image = image.resize(new_size)
+        logger.debug(
+            "Created %dx%d canvas and resized image to %dx%d in %.2f ms",
+            monitor_width,
+            monitor_height,
+            image.width,
+            image.height,
+            (time.perf_counter_ns() - phase_started) / 1_000_000,
+        )
+        phase_started = time.perf_counter_ns()
         paste_x = (background_width - image.width) // 2 + options.left_padding
         paste_y = (background_height - image.height) // 2 + options.top_padding
 
@@ -272,6 +386,10 @@ class WallpaperWorker:
             )
         background.paste(image, (paste_x, paste_y), image if has_transparency(image) else None)
         self._apply_padding(background, padding_color, options)
+        logger.debug(
+            "Composited wallpaper, border, and padding in %.2f ms",
+            (time.perf_counter_ns() - phase_started) / 1_000_000,
+        )
         return background
 
     @staticmethod
@@ -325,20 +443,39 @@ class WallpaperWorker:
                 return config_value
             if common_colors is None:
                 if request.use_common_color_cache and not request.redo_colors:
+                    phase_started = time.perf_counter_ns()
                     with Db(request.file_list) as db:
                         common_colors = db.get_common_color_cache(image_file_path)
+                    logger.debug(
+                        "Looked up common-color cache (%s) in %.2f ms",
+                        "hit" if common_colors is not None else "miss",
+                        (time.perf_counter_ns() - phase_started) / 1_000_000,
+                    )
                 if common_colors is None:
+                    phase_started = time.perf_counter_ns()
                     if "kmean" in config_value:
                         import kmeans
 
                         common_colors = kmeans.get_common_colors_from_image(image, self.config)
+                        color_algorithm = "kmeans"
                     else:
                         import mean_shift
 
                         common_colors = mean_shift.get_common_colors_from_image(image, self.config)
+                        color_algorithm = "mean shift"
+                    logger.debug(
+                        "Computed common colors using %s in %.2f ms",
+                        color_algorithm,
+                        (time.perf_counter_ns() - phase_started) / 1_000_000,
+                    )
                     if write_computed_colors_to_cache:
+                        phase_started = time.perf_counter_ns()
                         with Db(request.file_list) as db:
                             db.set_common_color_cache(image_file_path, common_colors)
+                        logger.debug(
+                            "Stored common colors in cache in %.2f ms",
+                            (time.perf_counter_ns() - phase_started) / 1_000_000,
+                        )
             return get_common_color(common_colors, config_value)
 
         return (

@@ -4,6 +4,7 @@ import random
 import re
 import sqlite3
 import string
+import time
 from collections import OrderedDict, defaultdict
 from random import choice, choices
 from sqlite3 import Cursor, OperationalError
@@ -344,6 +345,8 @@ class Db:
         return self._fetch_all(sql)
 
     def get_random_image(self, increment: bool = True) -> str:
+        started = time.perf_counter_ns()
+        query_started = time.perf_counter_ns()
         sql = f"""
         SELECT filepath
         FROM {self.table_id}
@@ -351,54 +354,121 @@ class Db:
         ORDER BY RANDOM() LIMIT 1;
         """
         result = self._fetch_one(sql)
+        logger.debug(
+            "Pure image selection query completed in %.2f ms",
+            (time.perf_counter_ns() - query_started) / 1_000_000,
+        )
         filepath = result["filepath"]
         if increment:
             self.increment_times_used(filepath)
         self.normalize_times_used()
+        logger.debug(
+            "Pure image selection completed in %.2f ms",
+            (time.perf_counter_ns() - started) / 1_000_000,
+        )
         return filepath
 
     def get_random_image_with_weighting(self, increment: bool = True) -> str:
+        started = time.perf_counter_ns()
         # Get all images and the times they've been used
+        query_started = time.perf_counter_ns()
         sql = f"""
-        SELECT filepath, times_used 
+        SELECT filepath, times_used, hidden
         FROM {self.table_id} 
-        WHERE active=1 AND is_directory=0 AND hidden=0;
+        WHERE active=1 AND is_directory=0;
         """
-        images = self.cur.execute(sql).fetchall()
+        active_images = self.cur.execute(sql).fetchall()
+        images = [
+            (filepath, times_used)
+            for filepath, times_used, hidden in active_images
+            if not hidden
+        ]
+        logger.debug(
+            "Weighted image selection fetched %d active images (%d eligible) in %.2f ms",
+            len(active_images),
+            len(images),
+            (time.perf_counter_ns() - query_started) / 1_000_000,
+        )
         # Break out filepaths and times_used into their own lists
+        choice_started = time.perf_counter_ns()
         filepaths, times_used = zip(*[(im[0], im[1]) for im in images])
         # Invert times_used, so we can use it as weights
         max_times_used = max(times_used)
+        least_used = min(value for _, value, _ in active_images)
+        least_used_count = sum(value == least_used for _, value, _ in active_images)
         weights = [max_times_used - w + 1 for w in times_used]
         # Pick a random image with the generated weights
         filepath = choices(filepaths, weights=weights)[0]
+        logger.debug(
+            "Weighted image selection built weights and chose an image in %.2f ms",
+            (time.perf_counter_ns() - choice_started) / 1_000_000,
+        )
         if increment:
+            selected_times_used = times_used[filepaths.index(filepath)]
             self.increment_times_used(filepath)
-        self.normalize_times_used()
+            if selected_times_used == least_used and least_used_count == 1:
+                least_used += 1
+        self.normalize_times_used(least_used)
+        logger.debug(
+            "Weighted image selection completed in %.2f ms",
+            (time.perf_counter_ns() - started) / 1_000_000,
+        )
         return filepath
 
     def get_random_image_from_least_used(self, increment: bool = True) -> str:
+        started = time.perf_counter_ns()
         # Get all images and the times they've been used
+        query_started = time.perf_counter_ns()
         sql = f"""
-        SELECT filepath, times_used 
+        SELECT filepath, times_used, hidden
         FROM {self.table_id} 
-        WHERE active=1 AND is_directory=0 AND hidden=0;
+        WHERE active=1 AND is_directory=0;
         """
-        images = self.cur.execute(sql).fetchall()
+        active_images = self.cur.execute(sql).fetchall()
+        images = [
+            (filepath, times_used)
+            for filepath, times_used, hidden in active_images
+            if not hidden
+        ]
+        logger.debug(
+            "Least-used image selection fetched %d active images (%d eligible) in %.2f ms",
+            len(active_images),
+            len(images),
+            (time.perf_counter_ns() - query_started) / 1_000_000,
+        )
         # Sort into buckets by times used
+        choice_started = time.perf_counter_ns()
         weights_dict = defaultdict(list)
         for filepath, times_used in images:
             weights_dict[times_used].append(filepath)
         # Get the least used images and pick a random image from that
         least_times_used = min(weights_dict)
         filepath = choice(weights_dict[least_times_used])
+        normalization_least_used = min(value for _, value, _ in active_images)
+        normalization_least_used_count = sum(
+            value == normalization_least_used for _, value, _ in active_images
+        )
+        logger.debug(
+            "Least-used image selection built buckets and chose an image in %.2f ms",
+            (time.perf_counter_ns() - choice_started) / 1_000_000,
+        )
         if increment:
             # Increase the counter for how many times this image has been used and return
             self.increment_times_used(filepath)
-        self.normalize_times_used()
+            if (
+                least_times_used == normalization_least_used
+                and normalization_least_used_count == 1
+            ):
+                normalization_least_used += 1
+        self.normalize_times_used(normalization_least_used)
+        logger.debug(
+            "Least-used image selection completed in %.2f ms",
+            (time.perf_counter_ns() - started) / 1_000_000,
+        )
         return filepath
 
     def increment_times_used(self, filepath: str) -> None:
+        started = time.perf_counter_ns()
         sql = f"""
         UPDATE {self.table_id}
         SET times_used = times_used + 1,
@@ -406,19 +476,49 @@ class Db:
         WHERE filepath=?;
         """
         self.cur.execute(sql, [filepath])
-
-    def normalize_times_used(self):
-        sql = f"""
-        WITH least_used AS (
-            SELECT min(times_used) AS m
-            FROM {self.table_id}
-            WHERE is_directory=0 AND active=1
+        logger.debug(
+            "Image usage counter update completed in %.2f ms",
+            (time.perf_counter_ns() - started) / 1_000_000,
         )
-        UPDATE {self.table_id} 
-        SET times_used = times_used - (SELECT m FROM least_used)
-        WHERE is_directory=0 AND active=1;
-        """
-        self.cur.execute(sql)
+
+    def normalize_times_used(self, least_used: Optional[int] = None):
+        started = time.perf_counter_ns()
+        if least_used is None:
+            least_used = self._scalar(f"""
+                SELECT min(times_used)
+                FROM {self.table_id}
+                WHERE is_directory=0 AND active=1;
+            """)
+            logger.debug(
+                "Image usage normalization found minimum %r in %.2f ms",
+                least_used,
+                (time.perf_counter_ns() - started) / 1_000_000,
+            )
+        else:
+            logger.debug("Image usage normalization using supplied minimum %d", least_used)
+        if not least_used:
+            logger.debug(
+                "Image usage normalization skipped in %.2f ms",
+                (time.perf_counter_ns() - started) / 1_000_000,
+            )
+            return
+
+        changes_before = self.conn.total_changes
+        update_started = time.perf_counter_ns()
+        self.cur.execute(f"""
+            UPDATE {self.table_id}
+            SET times_used = times_used - ?
+            WHERE is_directory=0 AND active=1;
+        """, [least_used])
+        logger.debug(
+            "Image usage normalization changed %d rows in %.2f ms",
+            self.conn.total_changes - changes_before,
+            (time.perf_counter_ns() - update_started) / 1_000_000,
+        )
+        logger.debug(
+            "Image usage normalization completed in %.2f ms",
+            (time.perf_counter_ns() - started) / 1_000_000,
+        )
 
     def get_active_folders(self, folder_name: str = None) -> Iterator[dict]:
         sql = f"""

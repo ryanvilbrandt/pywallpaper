@@ -281,3 +281,39 @@ class TestDb(TestCase):
                 db.cur.execute(sql).fetchall(),
             )
 
+    @patch("src.db.choices", return_value=[r"//NAS/Library1/ABC.png"])
+    def test_weighted_selection_normalizes_when_only_minimum_is_selected(self, _choices_mock: Mock):
+        with Db(self.table) as db:
+            filepaths = [
+                r"//NAS/Library1/ABC.png",
+                r"//NAS/Library1/DEF.jpg",
+            ]
+            db.add_images(filepaths, ephemeral=True)
+            db.increment_times_used(filepaths[1])
+
+            db.get_random_image_with_weighting()
+
+            sql = f"SELECT filepath, times_used FROM {db.table_id};"
+            self.assertEqual(
+                [
+                    ("//NAS/Library1/ABC.png", 0),
+                    ("//NAS/Library1/DEF.jpg", 0),
+                ],
+                db.cur.execute(sql).fetchall(),
+            )
+
+    def test_normalize_times_used_does_not_update_when_minimum_is_zero(self):
+        with Db(self.table) as db:
+            db.add_images([
+                r"//NAS/Library1/ABC.png",
+                r"//NAS/Library1/DEF.jpg",
+            ], ephemeral=True)
+            db.increment_times_used(r"//NAS/Library1/ABC.png")
+            changes_before_normalizing = db.conn.total_changes
+
+            with patch.object(db, "_scalar") as scalar_mock:
+                db.normalize_times_used(0)
+
+            scalar_mock.assert_not_called()
+            self.assertEqual(changes_before_normalizing, db.conn.total_changes)
+
