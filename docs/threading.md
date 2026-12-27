@@ -54,26 +54,8 @@ leaving one-off wx completions explicit during review.
   frame or controls.
 - The optional `kmeans.py` image-preview thread calls Pillow's standalone
   `Image.show` helper only. It does not touch wx or application state.
-- The pystray, watchdog, and wallpaper threads are daemon/background-owned as
-  before. Shutdown does not join them; queued GUI work is rejected after the
-  shutdown flag is set.
+- The pystray, watchdog, and wallpaper work runs on background threads. Shutdown
+  stops the tray icon and requests that the watcher and listeners stop. Queued
+  GUI work is rejected after the shutdown flag is set.
 
-## Manual Windows smoke checklist
-
-Run this checklist from an installed or development build before release. The
-Windows 11 pass is required for this change; repeat it on Windows 10 when a
-test machine is available.
-
-- [x] Tray Delete -> No closes the dialog and leaves the image and database row unchanged.
-- [x] Tray Delete -> Yes moves the displayed image, updates the database, notifies, and advances.
-- [ ] Advance on an empty list shows a usable modal that closes normally.
-- [x] Show Window restores the application window from the tray.
-- [ ] Show Logs Folder shows a usable error dialog when no file logger exists.
-- [x] Exit closes the tray icon and application without a late callback error.
-- [ ] Repeated rapid Advance requests admit only one wallpaper job at a time.
-- [x] Previous Image preserves the existing history behavior.
-- [ ] Padding preview and normal filepath text rendering still match their settings.
-- [ ] Keybinding capture closes normally and the saved binding invokes its action.
-
-Record the tested application version, Windows version, and any failures next
-to the release notes or pull request that performs this checklist.
+Use the [Windows smoke checklist](testing.md#manual-windows-smoke-checklist) when changing these paths.

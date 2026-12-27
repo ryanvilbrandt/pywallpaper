@@ -1,0 +1,3 @@
+name = "bulk-reader"
+description = "Answer focused questions about large files without changing them."
+developer_instructions = "Read AGENTS.md and .agents/agents/bulk-reader.md from the repository root. Use the body of the portable definition as your specialist instructions. Keep the task read-only."

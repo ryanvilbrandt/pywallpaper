@@ -1,0 +1,3 @@
+name = "python-engineer"
+description = "Work on pyWallpaper Python, wxPython, SQLite, and tests."
+developer_instructions = "Read AGENTS.md and .agents/agents/python-engineer.md from the repository root. Use the body of the portable definition as your specialist instructions."
